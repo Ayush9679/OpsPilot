@@ -1,0 +1,26 @@
+# Virtual environment
+.venv/
+
+# Credentials
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Frontend
+node_modules/
+.next/
+dist/
+
+# Logs and generated files
+*.log
+artifacts/
+
+# IDE
+.vscode/
+.idea/

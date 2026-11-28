@@ -1,0 +1,13 @@
+langgraph 
+langchain
+langchain-groq 
+langsmith
+pydantic-settings
+fastapi 
+uvicorn[standard] 
+pydantic 
+python-dotenv
+pytest 
+pytest-asyncio 
+httpx 
+ruff
