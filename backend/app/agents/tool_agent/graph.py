@@ -1,7 +1,10 @@
-
 import asyncio
 import json
-
+from ...security.guardrails import (
+    check_payload,
+    GuardrailError,
+    MAX_TOOL_BYTES
+)
 from typing import Literal
 from uuid import uuid4
 
@@ -48,7 +51,12 @@ class ToolDecision(BaseModel):
     reason: str
 
 
-def build_tool_agent(llm=None):
+def build_tool_agent(
+    llm=None,
+    checkpointer=None,
+    synchronous=False,
+    approval_guard=None
+):
 
     llm = llm if llm is not None else get_llm()
 
@@ -110,6 +118,7 @@ def build_tool_agent(llm=None):
         }
 
         try:
+            check_payload(context)
 
             decision = await selector.ainvoke([
 
@@ -121,6 +130,7 @@ def build_tool_agent(llm=None):
                 )
 
             ])
+            check_payload(decision.model_dump())
 
             if decision.action == "unsupported":
 
@@ -153,6 +163,10 @@ def build_tool_agent(llm=None):
     def validate(state: ToolAgentState):
 
         try:
+            check_payload(
+                state["arguments"],
+                max_bytes=MAX_TOOL_BYTES
+            )
 
             validated = validate_tool_call(
                 state["tool_name"],
@@ -183,7 +197,7 @@ def build_tool_agent(llm=None):
                 )
             }
 
-        except ToolValidationError as error:
+        except (ToolValidationError, GuardrailError) as error:
 
             return {
                 "status": "blocked",
@@ -231,8 +245,39 @@ def build_tool_agent(llm=None):
     # ==========================================
 
     async def execute(state: ToolAgentState):
+        check_payload(
+        state["arguments"],
+        max_bytes=MAX_TOOL_BYTES
+        )
 
         try:
+
+            if state["policy"] == "local_write":
+
+                if state.get("approved") is not True:
+
+                    raise ToolValidationError(
+                        "Human approval required"
+                    )
+
+                if (
+                    synchronous
+                    or checkpointer is not None
+                    or approval_guard is not None
+                ):
+
+                    if approval_guard is None:
+
+                        raise ToolValidationError(
+                            "Durable execution authorization required"
+                        )
+
+                    try:
+                        approval_guard(state)
+                    except Exception as error:
+                        raise ToolValidationError(
+                            "Durable execution authorization denied"
+                        ) from error
 
             result = await asyncio.wait_for(
 
@@ -256,6 +301,24 @@ def build_tool_agent(llm=None):
                 timeout=TOOL_TIMEOUT
             )
 
+            try:
+
+                check_payload(
+                result,
+                max_bytes=MAX_TOOL_BYTES
+                )
+
+            except GuardrailError:
+
+                return {
+                    "status": "execution_unconfirmed",
+                    "result": None,
+                    "error": (
+                    "Tool response failed security screening. "
+                    "Do not automatically retry."
+                    )
+             }
+
             if not result["success"]:
 
                 return {
@@ -269,7 +332,7 @@ def build_tool_agent(llm=None):
                 "status": "executed"
             }
 
-        except ToolValidationError as error:
+        except (ToolValidationError, GuardrailError) as error:
 
             return {
                 "status": "blocked",
@@ -323,18 +386,27 @@ def build_tool_agent(llm=None):
 
     workflow = StateGraph(ToolAgentState)
 
-    workflow.add_node("discover_tools", discover)
+    workflow.add_node(
+        "discover_tools",
+        (lambda state: asyncio.run(discover(state)))
+        if synchronous else discover
+    )
 
-    workflow.add_node("select_tool", select_tool)
+    workflow.add_node(
+        "select_tool",
+        (lambda state: asyncio.run(select_tool(state)))
+        if synchronous else select_tool
+    )
 
     workflow.add_node("validate_tool", validate)
 
-    workflow.add_node(
-        "request_approval",
-        request_approval
-    )
+    workflow.add_node("request_approval", request_approval)
 
-    workflow.add_node("execute_tool", execute)
+    workflow.add_node(
+        "execute_tool",
+        (lambda state: asyncio.run(execute(state)))
+        if synchronous else execute
+    )
 
     workflow.add_node("finalize", finalize)
 
@@ -400,7 +472,11 @@ def build_tool_agent(llm=None):
     workflow.add_edge("finalize", END)
 
     return workflow.compile(
-        checkpointer=InMemorySaver()
+        checkpointer=(
+            checkpointer
+            if checkpointer is not None
+            else InMemorySaver()
+        )
     )
 
 
